@@ -4,7 +4,7 @@ Agents are the central orchestrator in Riffer. They manage the conversation flow
 
 ## When to Use Agents
 
-Use an agent when the task is open-ended and the LLM needs to reason, iterate, or call tools to produce a result. If your task follows a fixed sequence of steps with no LLM decision-making, consider a simpler pipeline instead.
+Use an agent when the task is open-ended and the LLM needs to reason, iterate, or call tools to produce a result. If your task follows a fixed sequence of steps with no LLM decision-making, use a [Workflow](15_WORKFLOWS.md) instead — workflows let the application define the steps while still letting agents and tools do the work inside individual steps.
 
 ## Defining an Agent
 

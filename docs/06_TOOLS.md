@@ -6,6 +6,8 @@ Tools are callable functions that agents can invoke to interact with external sy
 
 Use tools when your agent needs to fetch external data, call APIs, query databases, or perform side effects. If the agent only needs to generate text from its training data, you do not need tools.
 
+Tools can also be invoked directly inside a [Workflow](15_WORKFLOWS.md) step via `Tool#call_with_validation`, when the application — not the LLM — should decide when the tool runs.
+
 ## Defining a Tool
 
 Create a tool by subclassing `Riffer::Tool`:

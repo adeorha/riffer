@@ -3,6 +3,7 @@ _yardoc
 !.bundle/config
 .env
 .vscode
+.idea/
 .yardo
 coverage
 doc
