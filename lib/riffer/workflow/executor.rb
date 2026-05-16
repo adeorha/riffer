@@ -68,21 +68,18 @@ class Riffer::Workflow::Executor
       current_data = step_result.output
     end
 
-    # Final workflow output validation. Failure here has no failed_step
-    # because it isn't attributable to a single step (per docs §Results).
-    begin
-      filtered = filter_to_declared_keys(current_data, @workflow_class.output)
-      validated_output = @workflow_class.output.validate(filtered)
-    rescue Riffer::ValidationError => e
-      return build_result(
-        status: :failure, error: e, input: validated_input,
-        step_results: step_results,
-        started_at: started_at, monotonic_start: monotonic_start
-      )
-    end
+    # No runtime workflow-output validation needed here: preflight already
+    # enforces that the final step's declared output satisfies the workflow
+    # output schema (see Workflow.check_subset_match!), and the step's own
+    # output validation has already accepted current_data against that same
+    # declared schema. Any future schema feature that can pass step output
+    # validation yet still fail workflow output validation (e.g. value-level
+    # enums on workflow output but not the step) would need a runtime check
+    # to be reintroduced.
+    final_output = filter_to_declared_keys(current_data, @workflow_class.output)
 
     build_result(
-      status: :success, output: validated_output, input: validated_input,
+      status: :success, output: final_output, input: validated_input,
       step_results: step_results,
       started_at: started_at, monotonic_start: monotonic_start
     )
@@ -115,11 +112,13 @@ class Riffer::Workflow::Executor
     name = step_def[:name]
     step_class = step_def[:klass]
 
-    # Input validation failure is not retried (per docs §retry_on).
+    # Input validation failure is not retried (per docs §retry_on). The raw
+    # upstream value is not exposed on the StepResult; instead .input is {}
+    # to mirror how workflow input validation failure exposes .input == nil.
     begin
       validated_input = step_class.input.validate(current_input)
     rescue Riffer::ValidationError => e
-      return base_step_data(name, step_class, :failure, current_input, 0, error: e)
+      return base_step_data(name, step_class, :failure, {}, 0, error: e)
     end
 
     # State is mutated in place so we can read partial state after a

@@ -42,7 +42,7 @@ class FetchWeather < Riffer::Workflow::Step
 
   def call(context:, city:, country:)
     response = WeatherTool.new.call_with_validation(context: context, city: city, country: country)
-    raise Riffer::Error, response.error_message if response.error?
+    raise Riffer::ToolExecutionError, response.error_message if response.error?
 
     {forecast: response.content}
   end
@@ -135,7 +135,7 @@ output do
 end
 ```
 
-The final step's declared output must satisfy the workflow output schema during preflight. A declared mismatch raises `Riffer::ArgumentError` before any step runs.
+The final step's declared output must satisfy the workflow output schema during preflight. A declared mismatch raises `Riffer::ArgumentError` before any step runs. The workflow output schema is _not_ re-validated at the end of a run, because subset matching plus per-step output validation already guarantees the final data satisfies it.
 
 ### step
 
@@ -220,11 +220,11 @@ class FetchWeather < Riffer::Workflow::Step
 end
 ```
 
-Multiple exception classes can be passed. A retry is attempted when the raised exception `is_a?` any configured class. This means subclasses also match.
+Multiple exception classes can be passed. A retry is attempted when the raised exception `is_a?` any configured class. This means subclasses also match. Only `StandardError` and its descendants are eligible; the runner uses Ruby's `rescue` (which intercepts `StandardError`), so listing higher ancestors like `Exception`, `Interrupt`, or `SystemExit` raises `Riffer::ArgumentError` at declaration time.
 
-`attempts:` is the total number of attempts, including the first call. `wait:` is the delay in seconds between failed attempts. `backoff:` accepts a retry strategy. The MVP supports only `:constant`; other values raise `Riffer::ArgumentError`.
+`attempts:` is the total number of attempts, including the first call, and must be a positive integer. `wait:` is the delay in seconds between failed attempts and defaults to `0`. `backoff:` accepts a retry strategy and defaults to `:constant`; the MVP supports only `:constant`, so other values raise `Riffer::ArgumentError`.
 
-Retry only applies to exceptions raised while executing `call`. Input validation failures, invalid return values, output validation failures, and final workflow output validation failures are not retried.
+Retry only applies to exceptions raised while executing `call`. Input validation failures, invalid return values, and output validation failures are not retried. If both `retry_on` and an exception-raising `call` are present, retries run first; the captured `:failure` only appears after retries are exhausted.
 
 ### propagate_tripwire
 
@@ -241,9 +241,9 @@ end
 
 `propagate_tripwire` does not return. It halts the step's execution immediately, like `raise`. Code after the call is unreachable.
 
-The helper accepts only an existing `Riffer::Guardrails::Tripwire` object; it is intended for forwarding a guardrail block, not for application-level halts. To stop a workflow from your own application logic, raise an exception inside `call`. The runner converts it into a failed `Riffer::Workflow::StepResult` with status `:failure`.
+The helper accepts only an existing `Riffer::Guardrails::Tripwire` object; it is intended for forwarding a guardrail block, not for application-level halts. To stop a workflow from your own application logic, raise an exception inside `call`. The runner converts it into a failed `Riffer::Workflow::StepResult` with status `:failure` (after retries, if `retry_on` is configured for the raised class).
 
-The forwarded tripwire object is preserved on the step result and workflow result. The workflow result status is `:tripwire`, not `:failure`. Tripwires are not retried.
+The forwarded tripwire object is preserved on the step result and workflow result. The workflow result status is `:tripwire`, not `:failure`. Tripwires are not retried: `propagate_tripwire` uses `throw`, which unwinds the stack past any `rescue` clause (including the one used by `retry_on`), so a tripwire cannot be accidentally swallowed by retry behaviour.
 
 ## Results
 
@@ -267,7 +267,7 @@ result.duration       # => elapsed runtime in seconds
 result.to_h           # => serializable hash
 ```
 
-`result.failed_step` is also nil for failures that happen before any step runs (workflow input validation) or after the last step (final workflow output validation). In those cases, inspect `result.error` directly.
+`result.failed_step` is also nil for failures that happen before any step runs (workflow input validation). In that case, inspect `result.error` directly.
 
 `Riffer::Workflow::StepResult` describes one step.
 
@@ -275,7 +275,7 @@ result.to_h           # => serializable hash
 step_result.name        # => :fetch_weather, the unique step identifier within the workflow
 step_result.step        # => FetchWeather
 step_result.status      # => :success, :failure, or :tripwire
-step_result.input       # => input passed to this step
+step_result.input       # => validated input passed to this step, {} if input validation failed
 step_result.output      # => output returned by this step, nil unless successful
 step_result.error       # => exception for this step, nil unless failed
 step_result.tripwire    # => tripwire for this step, nil unless tripped
@@ -300,7 +300,7 @@ This is an intentional difference from systems that model a tripped step as a fa
 
 `started_at` and `finished_at` are UTC `Time` values. `to_h` serializes them as ISO8601 UTC strings.
 
-Durations are measured in seconds as `Float` values using a monotonic clock, not by subtracting wall-clock timestamps. Workflow duration covers the full run, including validation, attempted steps, retries, and retry waits. Step duration covers that step's validation, call attempts, retry waits, and output validation.
+Durations are measured in seconds as `Float` values using a monotonic clock, not by subtracting wall-clock timestamps. Workflow duration covers the full run, including preflight, workflow input validation, attempted steps, retries, and retry waits. Step duration covers that step's input validation, call attempts, retry waits, and output validation.
 
 The `tripwire` and `error` objects on the result are the same Ruby references that originated upstream (e.g. the same `Riffer::Guardrails::Tripwire` returned by a blocked agent response). The objects are not copied or cloned. Their attributes are read-only `attr_reader`s, but any mutable internals (like `metadata` hashes) are shared.
 
@@ -374,7 +374,6 @@ Captured failures include:
 - Step input validation failures.
 - Exceptions raised by a step after retry attempts are exhausted.
 - Step return values that fail the step's `output` schema validation.
-- Final workflow output validation failures.
 
 Captured tripwires include:
 
@@ -382,11 +381,11 @@ Captured tripwires include:
 
 Configuration errors still raise because they indicate invalid code, not a failed run. Examples include duplicate step names, step classes that do not inherit from `Riffer::Workflow::Step`, running a workflow with no steps, declared schema mismatches between adjacent steps, a final step's declared output not satisfying the workflow's declared output, and declaring `:context` as a workflow input parameter.
 
-Step-to-step compatibility is checked during preflight using subset matching: every required key in the downstream step's `input` must exist as a key in the upstream step's `output` with a compatible type. Extra upstream output keys are allowed and are dropped before passing data to the next step. Optional downstream input keys are allowed even if not present in upstream output. A failed match raises `Riffer::ArgumentError` before executing any steps.
+Step-to-step compatibility is checked during preflight using subset matching: every required key in the downstream step's `input` must exist as a key in the upstream step's `output` with the same declared type. The match uses strict type equality (`Integer` and `Numeric` are not interchangeable; there is no notion of covariance in the MVP). Extra upstream output keys are allowed and are dropped before passing data to the next step. Optional downstream input keys are allowed even if not present in upstream output (and are _not_ type-checked during preflight; a runtime type mismatch on an optional key surfaces as a step input validation failure). A failed match raises `Riffer::ArgumentError` before executing any steps.
 
 Failed workflow input validation produces a `Riffer::Workflow::Result` with an empty `result.step_results` array, `result.failed_step == nil`, and `result.input == nil`. Inspect `result.error` for the validation message. The raw invalid input is not exposed.
 
-Failed step input validation, step exceptions, and step output validation produce a failed `Riffer::Workflow::StepResult` for that step, accessible as `result.failed_step`. Steps after the failed step do not run.
+Failed step input validation, step exceptions, and step output validation produce a failed `Riffer::Workflow::StepResult` for that step, accessible as `result.failed_step`. Steps after the failed step do not run. On step input validation failure, the StepResult's `input` is `{}` (the raw upstream value is not exposed, mirroring the way workflow input validation failure surfaces `result.input == nil`).
 
 A tripped step produces a tripped `Riffer::Workflow::StepResult` for that step and a `Riffer::Workflow::Result` with `status == :tripwire`. The workflow is not considered failed in this case: `failure?` is false, `error` is nil, and `tripwire?` is true.
 
@@ -418,8 +417,8 @@ The MVP is intentionally narrow:
 - Step-level retry over workflow-level retry: retries are configured on individual steps, not on the whole workflow. This requires more per-step configuration, but retry safety depends on the operation: fetching weather may be safe to retry while sending an email or charging a card may not be.
 - Constant backoff only over full retry policies: the MVP supports `backoff: :constant` and reserves the option for future strategies. This provides fewer retry controls now, but keeps implementation small while preserving the public API shape for linear, exponential, or jittered backoff later.
 - Stop-on-first-terminal-step over skipped-step tracking: workflows stop at the first failed or tripped step and `result.step_results` includes only attempted steps. This means unrun steps are not represented, but keeps sequential results compact and avoids inventing skipped-state semantics before branching exists.
-- Subset matching for step-to-step schemas over strict equality: the downstream step's required input keys must exist in the upstream step's output with compatible types, but extra upstream keys are allowed (and dropped). This is more permissive than strict equality, but matches the way real pipelines evolve. For shapes that do not subset-match, a future `.map`-style transform between steps (mirroring Mastra's `.map()`) would let users reshape data without writing a passthrough step.
-- Explicit step name over deriving from class: `step :normalize_location, NormalizeLocation` repeats information that could be auto-derived from the class identifier. This is slightly more verbose, but lets the same step class appear under different identifiers within one workflow (or across workflows), and keeps result naming stable when classes are renamed.
+- Subset matching for step-to-step schemas over hash equality: the downstream step's required input keys must exist in the upstream step's output with the same declared type, but extra upstream keys are allowed (and dropped). This is more permissive than requiring the two hashes to match exactly, but matches the way real pipelines evolve. Types themselves are still compared with strict equality — `Integer` and `Numeric` are not interchangeable — to keep the matcher predictable. For shapes that do not subset-match, a future `.map`-style transform between steps (mirroring Mastra's `.map()`) would let users reshape data without writing a passthrough step.
+- Explicit step name over deriving from class: `step :normalize_location, NormalizeLocation` repeats information that could be auto-derived from the class identifier. This is slightly more verbose, but lets the same step class appear under different identifiers within one workflow (or across workflows), and keeps result naming stable when classes are renamed. See the matching entry under [Open Questions](#open-questions) for the inverse view.
 - Context shared by reference, not frozen or cloned: `context:` is forwarded to every step as the same object. This is faster and lets steps share large structures cheaply, but steps that mutate `context` will affect subsequent steps. Mutating `context` is undefined behavior and should be avoided.
 
 ## What I Would Build Next
@@ -446,117 +445,18 @@ The MVP is intentionally narrow:
 ## Open Questions
 
 - Should `propagate_tripwire` accept a plain string for application-level halts (constructing a workflow-owned `Riffer::Guardrails::Tripwire` with synthetic `guardrail` and `phase` values)? This would let users trip a workflow from their own logic without raising. The current MVP only forwards existing tripwires.
-- Should `step Class` infer the step name from the class identifier (snake_case), with `step Class, as: :name` to override? This would remove the duplication in the common case but trade away the explicitness of always seeing the name at the step site.
+- Should `step Class` infer the step name from the class identifier (snake_case), with `step Class, as: :name` to override? This would remove the duplication in the common case but trade away the explicitness of always seeing the name at the step site, and would lose the ability for the same class to appear under different identifiers (see the corresponding [Trade-off](#trade-offs-made-and-why) for the case in favour of the current design).
 - Should `context` be deep-frozen at workflow start to make read-only-by-convention enforceable? This would cost cycles for large contexts and may surprise callers who pass mutable structures intentionally; worth a benchmark before deciding.
 - Should a future agent-step adapter use the agent identifier as the default step name, accept a `Riffer::Params` output schema for structured output, and expose an `on_finish` callback? This is intentionally left out of the MVP until direct step usage clarifies the API.
 
 ## Implementation Plan
 
-The implementation is broken into phases. Each phase is independently shippable and testable. The plan mirrors the decisions documented above; if a behavior in code diverges from the doc, the doc wins (or the doc gets updated alongside the code).
+The work was scoped into five phases, each independently shippable and testable. This skeleton lists the phases and what each one delivers; the granular checklist (per-class fields, per-step retry-validation rules, full test enumeration) lives in `WORKFLOWS_IMPLEMENTATION_PLAN.md` at the repo root.
 
-### Phase 1: Core classes and schema
+1. **Core classes and schema.** Subclass-DSL base classes `Riffer::Workflow` and `Riffer::Workflow::Step`, the `Result` and `StepResult` value objects with their `#status` / predicate / `#to_h` contracts, and the `input` / `output` DSL wiring (reusing `Riffer::Params`).
+2. **Step lifecycle and retry.** `Step.retry_on` with full input validation (including rejecting non-`StandardError` classes so the policy and the runner stay aligned), `propagate_tripwire` via `throw` so it survives `rescue`, and a default `Step#call` that raises `NotImplementedError`.
+3. **Workflow orchestration.** `Workflow.run` delegates to a per-run `Riffer::Workflow::Executor`. Preflight (subset matching between adjacent steps; final step output vs. workflow output) raises configuration errors. The executor then runs workflow input validation, each step's input validation → retry-wrapped `call` → output validation, and captures runtime failures and tripwires into the `Result`. UTC `Time` for `started_at` / `finished_at`; monotonic clock for durations.
+4. **Tests.** One test file per public component (`workflow_test.rb`, `workflow/step_test.rb`, `workflow/result_test.rb`, `workflow/step_result_test.rb`, `workflow/executor_test.rb`). Covers happy paths, every captured-failure path, tripwire propagation, retry behaviour (including subclass matching and exhaustion), output filtering, and configuration-error raises. Agent/tool usage inside steps relies on existing coverage in `test/riffer/agent_test.rb` and `test/riffer/tool_test.rb`.
+5. **Documentation integration.** This file (`docs/15_WORKFLOWS.md`), an entry in the docs overview, and cross-links from `docs/03_AGENTS.md` and `docs/06_TOOLS.md`.
 
-1. Add `Riffer::Workflow` (subclass-DSL base class).
-2. Add `Riffer::Workflow::Step` (subclass-DSL base class).
-3. Add `Riffer::Workflow::Result`:
-   - `#status` reader returning `:success`, `:failure`, or `:tripwire`.
-   - Predicates `#success?`, `#failure?`, `#tripwire?` derived from `#status` (so they cannot drift out of sync).
-   - `attr_reader`s for `input`, `output`, `error`, `tripwire`, `step_results`, `failed_step`, `tripped_step`, `started_at`, `finished_at`, `duration`.
-   - `#to_h` serializes `Time` as ISO8601 UTC strings; tripwires via their existing `#to_h`; errors via `class.name` + `message` + `backtrace.first(5)`.
-4. Add `Riffer::Workflow::StepResult`:
-   - Same `#status`/predicates/`#to_h` shape as `Result`.
-   - `attr_reader`s for `name`, `step`, `input`, `output`, `error`, `tripwire`, `attempts`, `started_at`, `finished_at`, `duration`.
-5. Wire up `input` and `output` DSL on both `Workflow` and `Step` to instantiate `Riffer::Params` from the block. Both blocks are required on every step.
-6. Reject `:context` as a workflow input parameter at class load time, raising `Riffer::ArgumentError`.
-
-### Phase 2: Step lifecycle and retry
-
-1. Implement `Step.retry_on(*error_classes, attempts:, wait: 0, backoff: :constant)` with validation:
-   - At least one error class.
-   - `attempts` must be a positive integer.
-   - `wait` must be a non-negative numeric.
-   - `backoff` must be `:constant`; other values raise `Riffer::ArgumentError`.
-2. Implement the step-level `propagate_tripwire(tripwire)` helper:
-   - Accepts only `Riffer::Guardrails::Tripwire`; other inputs raise `Riffer::ArgumentError`.
-   - Halts execution via `throw` (mirroring `Agent#interrupt!`).
-   - The thrown value carries the tripwire to the runner.
-3. Implement default `Step#call` that raises `NotImplementedError`.
-
-### Phase 3: Workflow orchestration
-
-1. Implement class-level `Workflow.run(context: nil, **input)` as a thin delegator to a new `Riffer::Workflow::Executor`. The `Executor` lives for one run and owns per-run state (step results, timing, current data); the `Workflow` class itself stays a stateless declaration of steps and schemas.
-2. Implement `Workflow.preflight!`: walk declared steps in order and verify subset-match between each step's `output` and the next step's `input`. Verify the final step's `output` satisfies the workflow `output`. Raise `Riffer::ArgumentError` on mismatch.
-3. `Executor#call` runs preflight first (configuration errors raise; not captured), then validates workflow input via `Riffer::Params`. On failure, return a failed `Result` with empty `step_results` and `input == nil`.
-4. For each step, in declaration order, the `Executor`:
-   1. Validates step input against the step's `input` schema. On failure, builds a failed `StepResult` and stops.
-   2. Applies retry policy around `call`. Each attempt:
-      - Catches only the `retry_on` error classes.
-      - Sleeps `wait` between attempts (constant backoff only).
-      - Catches the `propagate_tripwire` `throw` at the step boundary and short-circuits to a tripped `StepResult`.
-   3. Validates the return value against the step's `output` schema. Converts non-Hash returns into a clear validation error rather than letting `Riffer::Params` raise `TypeError`. Drops output keys not in the schema. On failure, builds a failed `StepResult` and stops.
-   4. Appends the successful `StepResult` to the result.
-5. Validates the final step's output against the workflow `output` schema. On failure, returns a failed `Result` (no `failed_step`).
-6. Captures `started_at`/`finished_at` as UTC `Time`. Captures duration via `Process.clock_gettime(Process::CLOCK_MONOTONIC)`.
-
-### Phase 4: Tests
-
-Tests mirror the `lib/riffer/workflow*` file layout under `test/riffer/`. Each file is scoped to one component, so failures point at the right place to look.
-
-#### `test/riffer/workflow_test.rb` — Workflow class (DSL + preflight)
-
-- `input` / `output` DSL store schemas; return `nil` when not declared.
-- `step` DSL appends in declaration order; rejects non-Step classes; rejects duplicate names; coerces String names to Symbols.
-- `:context` rejected as a workflow input parameter at class load (raises `Riffer::ArgumentError`).
-- `Workflow.run` delegates to `Executor` and returns a `Result`.
-- `Workflow.preflight!` raises `Riffer::ArgumentError` for: missing workflow input, missing workflow output, no steps, missing step input/output, adjacent schema mismatch (missing key, type mismatch), workflow output not satisfied by final step.
-- `preflight!` allows extra upstream output keys (subset matching) and optional downstream input keys missing upstream.
-
-#### `test/riffer/workflow/step_test.rb` — Step class (DSL + retry + tripwire)
-
-- `input` / `output` DSL store schemas.
-- Default `Step#call` raises `NotImplementedError`.
-- `retry_on` stores a frozen policy with all four fields; `wait` defaults to 0.
-- `retry_on` validation: rejects empty error-class list, non-`Exception` classes, zero/negative/non-Integer `attempts`, negative/non-Numeric `wait`, `backoff` other than `:constant`.
-- `retry_policy` returns `DEFAULT_RETRY_POLICY` when `retry_on` not declared (one attempt, no error classes).
-- `propagate_tripwire` throws to the `TRIPWIRE_THROW` tag with the tripwire payload.
-- `propagate_tripwire` does not return — code after the call is unreachable.
-- `propagate_tripwire` rejects non-Tripwire arguments.
-- `propagate_tripwire`'s `throw` escapes a `rescue` block (so `retry_on` cannot swallow it).
-
-#### `test/riffer/workflow/result_test.rb` — Result API
-
-- Constructor rejects unknown status; accepts each valid status; defaults optional fields to `nil`/`[]`.
-- Predicates `success?`, `failure?`, `tripwire?` derive from `status` (no drift).
-- `to_h` serializes timestamps as ISO8601 UTC strings.
-- `to_h` includes `status`, `output`, `input`, `duration`, `step_results`.
-- `to_h` serializes errors as `class` + `message` + first 5 backtrace frames; handles errors with no backtrace.
-- `to_h` serializes tripwire via its own `#to_h`.
-- `to_h` serializes `failed_step` / `tripped_step` as their names only.
-
-#### `test/riffer/workflow/step_result_test.rb` — StepResult API
-
-- Same status/predicate/timestamp/error/tripwire shape as `Result`.
-- Exposes `name`, `step`, `input`, `attempts`.
-- `to_h` serializes `step` as the class name string.
-
-#### `test/riffer/workflow/executor_test.rb` — Orchestration end-to-end (via `Workflow.run`)
-
-- **Happy path:** sequential execution, data flows step-to-step, `context:` is forwarded to every step.
-- **Workflow input validation failure:** empty `step_results`, `input == nil`, `failed_step == nil`.
-- **Step input validation failure:** failed `StepResult`, downstream steps not run.
-- **Step exception, no `retry_on`:** failed after one attempt.
-- **Step exception, with `retry_on`:** succeeds on a later attempt with accurate `attempts` counter; exhausted retries become `:failure`; non-listed exceptions are not retried; `is_a?` matches subclasses.
-- **Step output validation failure:** non-Hash returns, string keys, missing required keys, wrong types — all captured as `:failure`.
-- **Output filtering:** keys not declared in the output schema are dropped.
-- **Tripwire propagation:** tripped `StepResult`, workflow `:tripwire` status, original tripwire reference preserved (not copied), retry bypass even with `retry_on` configured.
-- **Halted execution:** only attempted steps appear in `step_results`.
-- **Result serialization:** `to_h` round-trip with ISO8601 timestamps.
-- **Configuration errors raise (not captured):** no steps, adjacent schema mismatch.
-
-Agent and tool usage inside steps is not separately tested here — workflows call `Riffer::Agent.generate` and `Riffer::Tool#call_with_validation` unchanged, and those primitives are already covered by `test/riffer/agent_test.rb` and `test/riffer/tool_test.rb`.
-
-### Phase 5: Documentation integration
-
-1. Confirm `docs/15_WORKFLOWS.md` follows the existing numbered-docs convention.
-2. Add a link from the docs index/overview so the file is discoverable from the rest of the documentation.
-3. Cross-link from `docs/03_AGENTS.md` and `docs/06_TOOLS.md` where workflow integration is relevant.
+If a behaviour in code diverges from `docs/15_WORKFLOWS.md`, the doc wins (or the doc gets updated alongside the code).

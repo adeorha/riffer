@@ -63,8 +63,12 @@ class Riffer::Workflow::Step
   def self.retry_on(*error_classes, attempts:, wait: 0, backoff: :constant)
     raise Riffer::ArgumentError, "retry_on requires at least one error class" if error_classes.empty?
 
-    unless error_classes.all? { |c| c.is_a?(Class) && c <= Exception }
-      raise Riffer::ArgumentError, "retry_on error classes must be Exception subclasses"
+    # The runner uses `rescue => e` (i.e. `rescue StandardError`), so anything
+    # outside StandardError (Interrupt, SystemExit, etc.) cannot actually be
+    # retried in practice — reject at declaration time so the policy and the
+    # runtime behaviour stay aligned.
+    unless error_classes.all? { |c| c.is_a?(Class) && c <= StandardError }
+      raise Riffer::ArgumentError, "retry_on error classes must be StandardError subclasses"
     end
 
     unless attempts.is_a?(Integer) && attempts > 0

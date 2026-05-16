@@ -67,11 +67,20 @@ describe Riffer::Workflow::Step do
       expect(error.message).must_match(/at least one error class/)
     end
 
-    it "rejects non-Exception classes" do
+    it "rejects non-StandardError classes" do
       error = expect {
         Class.new(Riffer::Workflow::Step) { retry_on String, attempts: 3 }
       }.must_raise(Riffer::ArgumentError)
-      expect(error.message).must_match(/Exception subclasses/)
+      expect(error.message).must_match(/StandardError subclasses/)
+    end
+
+    it "rejects Exception ancestors that aren't StandardError descendants" do
+      [Exception, Interrupt, SystemExit].each do |c|
+        error = expect {
+          Class.new(Riffer::Workflow::Step) { retry_on c, attempts: 3 }
+        }.must_raise(Riffer::ArgumentError)
+        expect(error.message).must_match(/StandardError subclasses/)
+      end
     end
 
     it "rejects zero attempts" do

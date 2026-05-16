@@ -121,6 +121,43 @@ describe Riffer::Workflow::Executor do
       expect(result.failed_step.name).must_equal :one
       expect(result.step_results.map(&:name)).must_equal [:one]
     end
+
+    it "exposes step_result.input as {} when step input validation fails" do
+      # Trigger step input validation failure via an optional downstream key
+      # with a stricter type than the upstream provides. Preflight only checks
+      # required keys, so this mismatch slips through to runtime.
+      upstream = Class.new(Riffer::Workflow::Step) do
+        input { required :x, String }
+        output do
+          required :y, String
+          required :extra, String
+        end
+        def call(context:, x:)
+          {y: x, extra: "abc"}
+        end
+      end
+      downstream = Class.new(Riffer::Workflow::Step) do
+        input do
+          required :y, String
+          optional :extra, Integer # type mismatch escapes preflight
+        end
+        output { required :z, String }
+        def call(context:, y:, extra: nil)
+          {z: y}
+        end
+      end
+      wf = Class.new(Riffer::Workflow) do
+        input { required :x, String }
+        output { required :z, String }
+        step :up, upstream
+        step :down, downstream
+      end
+      result = wf.run(x: "hi")
+      expect(result.failure?).must_equal true
+      expect(result.failed_step.name).must_equal :down
+      expect(result.failed_step.input).must_equal({})
+      expect(result.failed_step.attempts).must_equal 0
+    end
   end
 
   describe "step exception with no retry_on" do
@@ -314,8 +351,12 @@ describe Riffer::Workflow::Executor do
     end
   end
 
-  describe "final workflow output validation failure" do
-    it "returns a failed Result with no failed_step" do
+  describe "final workflow output schema mismatch" do
+    it "is caught by preflight; there is no runtime branch for it" do
+      # Workflow declares more than the final step provides. Preflight is the
+      # only gate: subset matching guarantees that anything which passes step
+      # output validation also satisfies the workflow output schema, so there
+      # is no runtime workflow-output validation path to test.
       step_klass = Class.new(Riffer::Workflow::Step) do
         input { required :x, String }
         output { required :y, String }
@@ -325,12 +366,6 @@ describe Riffer::Workflow::Executor do
       end
       wf = Class.new(Riffer::Workflow) do
         input { required :x, String }
-        # Workflow declares more than the final step provides — this would
-        # actually be caught by preflight. To trigger a runtime failure we
-        # need a workflow where the step output passes step validation but
-        # subsequently fails workflow validation; that requires nested or
-        # value-level checks that the MVP doesn't perform. So this test
-        # confirms the preflight path catches the misconfig.
         output do
           required :y, String
           required :z, String
