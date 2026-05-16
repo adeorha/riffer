@@ -37,6 +37,25 @@ end
 
 See [Tools](06_TOOLS.md) for details.
 
+### Workflow
+
+Workflows are deterministic, sequential pipelines for multi-step tasks. Use a workflow when the order of operations should be explicit and repeatable, rather than left to an agent to decide at runtime.
+
+```ruby
+class WeatherWorkflow < Riffer::Workflow
+  input  { required :location, String }
+  output { required :summary, String }
+
+  step :normalize_location, NormalizeLocation
+  step :fetch_weather,      FetchWeather
+  step :summarize_weather,  SummarizeWeather
+end
+
+result = WeatherWorkflow.run(location: "Vancouver, Canada")
+```
+
+See [Workflows](15_WORKFLOWS.md) for details.
+
 ### Structured Output
 
 Agents can return structured JSON responses that conform to a schema. The response is automatically parsed and validated. Schemas support nested objects (`Hash`), typed arrays (`Array, of:`), and arrays of objects (`Array` with block):
@@ -130,6 +149,7 @@ Response
 - [Getting Started](02_GETTING_STARTED.md) - Quick start guide
 - [Agents](03_AGENTS.md) - Agent configuration and usage
 - [Tools](06_TOOLS.md) - Creating tools
+- [Workflows](15_WORKFLOWS.md) - Sequential pipelines for multi-step tasks
 - [Configuration](10_CONFIGURATION.md) - Global configuration
 - [Evals](11_EVALS.md) - Evaluating agent quality
 - [Guardrails](12_GUARDRAILS.md) - Input/output validation
